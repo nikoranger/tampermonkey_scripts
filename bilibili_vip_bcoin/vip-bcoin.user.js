@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         B 站大会员每月 B 币券自动领取并投喂
 // @namespace    https://github.com/nikoranger/tampermonkey_scripts/tree/main/bilibili_vip_bcoin
-// @version      0.1.0
+// @version      0.2.0
 // @description  检测当前账号是否为大会员；若是，每月自动领取 5 张 B 币券并以「充电」方式投喂给指定用户，仅扣 B 币券/余额，不扣现金
 // @author       niko
 // @license      MIT
@@ -267,10 +267,10 @@
     }
   }
 
-  async function callCharge(csrf, upMid) {
+  async function callCharge(csrf, upMid, bpNum = settings.chargeNum) {
     // 1 B币 = 1 贝壳；is_bp_remains_prior=true 表示只用 B 币券/余额，不走真实支付。
     const params = {
-      bp_num: settings.chargeNum,
+      bp_num: bpNum,
       is_bp_remains_prior: 'true',
       up_mid: upMid,
       otype: 'up',
@@ -295,7 +295,7 @@
     const data = json.data || {};
     if (data.status === 4) return { ok: true, orderNo: data.order_no || '', message: '充电成功。' };
     if (data.status === -2) {
-      return { ok: false, message: `低于充电下限，请把「单次充电数量」调大（当前 ${settings.chargeNum}）。` };
+      return { ok: false, message: `低于充电下限，请把充电数量调大（当前 ${bpNum}）。` };
     }
     if (data.status === -4) {
       return { ok: false, message: 'B 币券/余额不足，可能本月券已用完或数量设置过大。' };
@@ -471,6 +471,7 @@
     registerMenu(`设置投喂目标 UID（当前：${currentUid}）`, setTargetUid);
     registerMenu(`设置单次充电数量（当前：${settings.chargeNum}）`, setChargeNum);
     registerMenu('立即检查并执行', () => runFlow({ manual: true }));
+    registerMenu('投喂剩余券（按当前余额）', chargeRemaining);
     registerMenu('查看本月状态', showStatus);
     registerMenu('标记本月已完成（避免重复投喂）', markDone);
     registerMenu(`调试日志：${settings.debug ? '开' : '关'}（点击切换）`, toggleDebug);
@@ -549,6 +550,69 @@
     window.clearTimeout(autoTimer);
     autoTimer = 0;
     toast(state.message, 'success', 6000);
+  }
+
+  async function chargeRemaining() {
+    if (running) {
+      toast('正在执行中，请稍候。', 'info', 4000);
+      return;
+    }
+    running = true;
+    try {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        toast('当前脚本管理器不支持 GM_xmlhttpRequest，无法调用 B 站接口。', 'error', 8000);
+        return;
+      }
+      const targetUid = Number(settings.targetUid || DEFAULT_TARGET_UID || 0);
+      if (!Number.isInteger(targetUid) || targetUid <= 0) {
+        toast('请先在油猴菜单里「设置投喂目标 UID」。', 'warn', 6000);
+        return;
+      }
+
+      const nav = readJson(await request('GET', API_NAV));
+      if (nav.code === -101 || (nav.data && nav.data.isLogin === false)) {
+        toast('当前未登录 B 站，请先登录后重试。', 'warn', 6000);
+        return;
+      }
+      if (nav.code !== 0 || !nav.data) {
+        toast(`账号信息接口异常（code=${nav.code} ${nav.message || ''}）。`, 'error', 8000);
+        return;
+      }
+
+      const wallet = nav.data.wallet || {};
+      const balance = Number(wallet.coupon_balance);
+      debug('剩余券查询', { balance, dueTime: wallet.coupon_due_time });
+      if (!Number.isInteger(balance) || balance <= 0) {
+        toast('当前没有可投喂的 B 币券余额。', 'info', 6000);
+        return;
+      }
+      if (balance < 2) {
+        toast(`当前只剩 ${balance} 张 B 币券，低于接口下限 2 张，无法投喂。`, 'warn', 6000);
+        return;
+      }
+
+      const csrf = getCsrf();
+      if (!csrf) {
+        toast('未能读取 bili_jct（CSRF Token），请确认已登录并刷新页面后重试。', 'error', 8000);
+        return;
+      }
+
+      const bpNum = Math.min(balance, 9999);
+      toast(`正在把剩余 ${bpNum} 张 B 币券投喂给 UID ${targetUid}…`, 'info', 0);
+      const charge = await callCharge(csrf, targetUid, bpNum);
+      debug('投喂剩余券结果', charge);
+      if (!charge.ok) {
+        toast(`投喂剩余券失败：${charge.message}`, 'error', 8000);
+        return;
+      }
+      toast(`已把 ${bpNum} 张 B 币券投喂给 UID ${targetUid}（仅扣券/余额）。`, 'success', 7000);
+    } catch (error) {
+      const message = `投喂剩余券失败：${describeError(error)}`;
+      toast(message, 'error', 8000);
+      warn(message, error);
+    } finally {
+      running = false;
+    }
   }
 
   function showStatus() {
