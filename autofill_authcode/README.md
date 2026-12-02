@@ -83,13 +83,27 @@ tesseractLangPath:   'https://unpkg.com/@tesseract.js-data/eng@1.0.0/4.0.0_best_
 - 全局模型缓存受油猴脚本存储配额限制；若写入失败，会自动退回当前站点的 Cache Storage。
 - 滑块/拼图/点选类验证码不适用（本脚本只处理字符型图片验证码）。
 
+## 严格 CSP 站点
+
+部分站点（例如报名/政务类系统）在响应头设置 `Content-Security-Policy: script-src 'unsafe-inline' 'self'`，且没有 `worker-src`、`'wasm-unsafe-eval'` 或外部 host 白名单。这类 CSP 会拦截：
+
+- ddddocr：ort 动态 `import()` 加载外部 `.mjs` 被拒，报 `no available backend found`，即使模型已下载成功；
+- Tesseract：`blob:` Worker 创建被拒（`worker-src` 缺失时回退到 `script-src`），npmmirror / unpkg / jsDelivr 三条线路全部失败。
+
+注意：**CDN 本身可达时，切换备用线路无效**——失败发生在 Worker 创建阶段，不是网络下载阶段。
+
+脚本默认元数据含 `@inject-into content`，在隔离世界执行，页面 CSP 不再生效，两个引擎都可正常初始化。重装或更新脚本后请确认这一行仍在。若个别浏览器/版本仍被拦截，按以下顺序处理：
+
+1. Tampermonkey 设置中把该脚本的注入模式改为「内容脚本」；
+2. 仅在访问该站点时临时放宽 CSP（限定站点的扩展），不要全局关闭浏览器安全策略；
+3. 改为外部 OCR：用 `GM_xmlhttpRequest` 把验证码图片发送到本机/自建 ddddocr 服务，脚本只负责取图与填入。GM 请求不受页面 CSP 限制。
+
 ## 已知限制
 
 - 脚本带 `@noframes`，不进入 iframe。若验证码位于 iframe 内，删除元数据中的这一行。
 - 不处理 Shadow DOM 内的元素（选择器无法穿透）；需要时请改用其他方案。
 - 页面用 `<canvas>` 绘制验证码且不改变 DOM 属性时，无法感知“换图”，请用菜单“立即识别并填入”手动触发。
 - 跨域验证码默认不支持；开启前需自行确认图片请求不会刷新或作废当前验证码，并在元数据中添加对应图片域名的 `@connect`。
-- 严格 CSP 的站点可能阻止 wasm/worker 加载；此时自动模式会尝试另一个引擎，仍失败可查看调试日志。
 - 请仅在你本人有权操作的站点使用，并遵守目标站点的使用条款。
 
 ## License

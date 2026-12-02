@@ -1,13 +1,14 @@
 // ==UserScript==
 // @name         图片验证码自动识别（ddddocr ONNX / Tesseract.js）
 // @namespace    https://github.com/nikoranger/tampermonkey_scripts/tree/main/autofill_authcode
-// @version      1.3.0
+// @version      1.3.1
 // @description  自动识别页面图片验证码并填入对应输入框；ddddocr ONNX 与 Tesseract.js 双引擎，可在油猴脚本菜单切换
 // @author       niko
 // @license      MIT
 // @match        *://*/*
 // @run-at       document-idle
 // @noframes
+// @inject-into  content
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
@@ -43,7 +44,9 @@
  * 7. 脚本默认带 @noframes（不进入 iframe）；若验证码位于 iframe 内，请删除元数据中的 @noframes 行。
  * 8. canvas 验证码若原地重绘而不改变 DOM，脚本无法自动感知，可用菜单“立即识别并填入”手动触发。
  * 9. Tesseract 默认只保留数字/字母白名单；中文验证码请把 tesseractWhitelist 置为空字符串。
- * 10. 请仅在你本人有权操作的站点使用，并遵守目标站点的使用条款。
+ * 10. 脚本通过 @inject-into content 在隔离世界运行，可避开站点响应头 CSP 对 blob Worker
+ *     与 wasm 动态 import 的拦截；若个别浏览器仍失败，见 README“严格 CSP 站点”一节。
+ * 11. 请仅在你本人有权操作的站点使用，并遵守目标站点的使用条款。
  *
  * 授权：MIT License（见 LICENSE）；内嵌字符集来自 ddddocr（MIT），
  *      第三方声明见 THIRD_PARTY_NOTICES.md。
