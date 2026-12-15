@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B 站大会员每月 B 币券自动领取并投喂
 // @namespace    https://github.com/nikoranger/tampermonkey_scripts/tree/main/bilibili_vip_bcoin
-// @version      0.3.0
-// @description  检测当前账号是否为大会员；若是，每月自动领取 5 张 B 币券（支持卡券包页面自动领取）并以「充电」方式投喂给指定用户，仅扣 B 币券/余额，不扣现金
+// @version      0.4.0
+// @description  检测当前账号是否为年度大会员；若是，每月自动领取 5 张 B 币券（支持卡券包页面自动领取）并以「充电」方式投喂给指定用户，仅扣 B 币券/余额，不扣现金
 // @author       niko
 // @license      MIT
 // @match        https://www.bilibili.com/*
@@ -23,13 +23,13 @@
  * 本脚本只在「当前浏览器已登录的 B 站账号」上执行三件事：
  *   1. 通过 nav 接口读取登录状态与大会员状态；
  *   2. 通过大会员权益接口（在卡券包页面优先点击页面领取按钮，失败或不在该页面时回退接口）
- *      领取当月的 5 张 B 币券（type=1）；
+ *      领取当月的 5 张 B 币券（type=1，年度大会员专享权益；月度/过期会员自动跳过）；
  *   3. 通过「B 币充电」接口把 B 币券投喂给指定 UID（is_bp_remains_prior=true，仅扣 B 币券/余额）。
  *
  * 它不会：
  *   - 伪造登录、Cookie 或会员身份，也不绕过任何会员/付费/DRM 校验；
  *   - 使用微信/支付宝等真实支付渠道（充电固定 is_bp_remains_prior=true，B 币不足时只报错，不扣款）；
- *   - 在账号不是大会员或未登录时执行领取；未配置目标 UID 时只领取 B 币券，不会执行投喂；
+ *   - 在账号不是年度大会员或未登录时执行领取；未配置目标 UID 时只领取 B 币券，不会执行投喂；
  *   - 上传或收集任何账号/页面数据，所有请求都发往 B 站自己的接口。
  *
  * 注意：上述接口均为 B 站网页端使用的非公开接口，未对外承诺稳定，可能随改版失效（例如引入 WBI 签名）。
@@ -43,6 +43,7 @@
   const LOG_PREFIX = '[bili-vip-bcoin]';
   const SETTINGS_KEY = 'biliVipBcoin.settings.v1';
   const STATE_KEY = 'biliVipBcoin.state.v1';
+  const CHARGE_LOCK_KEY = 'biliVipBcoin.chargeLock.v1';
   const TOAST_ID = 'bili-vip-bcoin-toast';
 
   const API_NAV = 'https://api.bilibili.com/x/web-interface/nav';
@@ -56,13 +57,14 @@
   const AUTO_DELAY_MS = 1500;
   const REQUEST_TIMEOUT_MS = 15000;
   const RETRY_COOLDOWN_MS = 30 * 60 * 1000;      // 失败后 30 分钟冷却
-  const IDLE_COOLDOWN_MS = 6 * 60 * 60 * 1000;   // 未登录/非大会员 6 小时后再查
+  const IDLE_COOLDOWN_MS = 6 * 60 * 60 * 1000;   // 未登录/非（年度）大会员/未配置目标 6 小时后再查
   const TERMINAL_STATUSES = new Set(['success']);
 
   const PACKAGE_CLAIM_DELAY_MS = 2500;           // 卡券包页面独立自动领取延迟（晚于主流程）
   const PACKAGE_CARD_WAIT_MS = 8000;             // 等待券卡片渲染的最长时间
   const PACKAGE_RESULT_WAIT_MS = 8000;           // 点击领取后等待结果的最长时间
   const PACKAGE_POLL_MS = 300;                   // DOM 轮询间隔
+  const CHARGE_LOCK_TTL_MS = 90 * 1000;          // 充电互斥锁有效期（防多标签页并发投喂，异常退出后自动失效）
 
   const DEFAULT_SETTINGS = Object.freeze({
     autoRun: true,
@@ -87,6 +89,7 @@
     refreshMenus();
     scheduleAutoRun();
     schedulePackageAutoClaim();
+    watchSpaNavigation();
   }
 
   /* ------------------------------------------------------------------ *
@@ -107,7 +110,7 @@
     if (!settings.autoRun) return true;
     resetStateIfNewMonth();
     if (TERMINAL_STATUSES.has(state.status)) return true;
-    const idle = state.status === 'logged-out' || state.status === 'not-vip' || state.status === 'no-target';
+    const idle = state.status === 'logged-out' || state.status === 'not-vip' || state.status === 'not-annual' || state.status === 'no-target';
     const cooldown = idle ? IDLE_COOLDOWN_MS : RETRY_COOLDOWN_MS;
     if (state.lastAttemptAt && Date.now() - state.lastAttemptAt < cooldown) return true;
     return false;
@@ -172,7 +175,7 @@
     const d = nav.data;
     const vipActive = d.vipStatus === 1 || (d.vip && d.vip.status === 1);
     const vipType = Number(d.vipType || (d.vip && d.vip.type) || 0);
-    const isVip = vipActive || vipType > 0;
+    const isVip = isAnnualVip(d);
     debug('nav', {
       mid: d.mid,
       uname: d.uname,
@@ -183,8 +186,17 @@
       couponBalance: d.wallet && d.wallet.coupon_balance,
     });
 
-    if (!isVip) {
+    // 每月 5 张 B 币券是年度大会员专享权益：月度大会员（vipType=1）与已过期会员
+    // （vipStatus=0，部分账号 vipType 仍保留 2）一律跳过，避免整月反复无效领券。
+    if (!vipActive) {
       return { status: 'not-vip', vip: false, message: '当前账号不是大会员，已跳过本月领取与投喂。' };
+    }
+    if (!isVip) {
+      return {
+        status: 'not-annual',
+        vip: true,
+        message: '当前账号不是年度大会员（B 币券为年度大会员专享权益），已跳过本月领取与投喂。',
+      };
     }
 
     const csrf = getCsrf();
@@ -233,25 +245,52 @@
     }
 
     // 5. 充电投喂（只认 data.status === 4；已成功则本月不再重复扣券）
-    const charge = await callCharge(csrf, targetUid);
-    debug('充电投喂结果', charge);
-    if (!charge.ok) {
+    //    多个 B 站标签页可能同时触发主流程（页面内 running 标志无法跨页互斥），
+    //    先取跨标签互斥锁，再从存储重读最新状态，避免并发重复扣券投喂。
+    if (!acquireChargeLock()) {
       return {
-        status: 'partial',
+        status: 'busy',
         vip: true,
         claimed,
         charged: false,
-        message: `B 币券已就绪，但投喂失败：${charge.message}`,
+        message: '检测到其他页面正在执行投喂，本次已跳过，稍后会自动确认本月结果。',
       };
     }
+    try {
+      const latest = loadState();
+      if (latest.charged && latest.month === state.month) {
+        state = latest;
+        return {
+          status: 'success',
+          vip: true,
+          claimed,
+          charged: true,
+          message: `本月已完成：B 币券${claimed === 'already' ? '此前已领取' : '已领取'}，并已投喂给 UID ${targetUid}。`,
+        };
+      }
 
-    return {
-      status: 'success',
-      vip: true,
-      claimed,
-      charged: true,
-      message: `本月完成：领取 5 张 B 币券并以充电方式投喂给 UID ${targetUid}（仅扣 B 币券/余额）。`,
-    };
+      const charge = await callCharge(csrf, targetUid);
+      debug('充电投喂结果', charge);
+      if (!charge.ok) {
+        return {
+          status: 'partial',
+          vip: true,
+          claimed,
+          charged: false,
+          message: `B 币券已就绪，但投喂失败：${charge.message}`,
+        };
+      }
+
+      return {
+        status: 'success',
+        vip: true,
+        claimed,
+        charged: true,
+        message: `本月完成：领取 5 张 B 币券并以充电方式投喂给 UID ${targetUid}（仅扣 B 币券/余额）。`,
+      };
+    } finally {
+      releaseChargeLock();
+    }
   }
 
   async function claimCoupons(csrf, navData) {
@@ -379,9 +418,8 @@
       const nav = readJson(await request('GET', API_NAV));
       if (nav.code !== 0 || !nav.data || nav.data.isLogin === false) return;
       const d = nav.data;
-      const vipActive = d.vipStatus === 1 || (d.vip && d.vip.status === 1);
-      const vipType = Number(d.vipType || (d.vip && d.vip.type) || 0);
-      if (!vipActive && vipType <= 0) return;
+      // B 币券为年度大会员专享权益，仅年度会员执行页面领取。
+      if (!isAnnualVip(d)) return;
       if (claimPromise || pageClaimPromise) return;
       const result = await claimViaPage(d);
       if (!result) return;
@@ -395,6 +433,24 @@
     } catch (error) {
       debug('卡券包页面自动领取异常', error);
     }
+  }
+
+  // account.bilibili.com 为 Vue SPA：站内导航到卡券包页面时脚本不会重新注入，
+  // 这里 hook pushState/replaceState/popstate，进入卡券包页面时补一次独立领取调度。
+  function watchSpaNavigation() {
+    const onLocationChanged = () => {
+      if (isPackagePage()) schedulePackageAutoClaim();
+    };
+    for (const type of ['pushState', 'replaceState']) {
+      const original = window.history[type];
+      if (typeof original !== 'function') continue;
+      window.history[type] = function (...args) {
+        const result = original.apply(this, args);
+        window.setTimeout(onLocationChanged, 0);
+        return result;
+      };
+    }
+    window.addEventListener('popstate', onLocationChanged);
   }
 
   async function claimBCoinOnPackagePage(navData) {
@@ -554,6 +610,24 @@
     resetStateIfNewMonth();
     state.claimed = claimed;
     gmSet(STATE_KEY, state);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 充电跨标签页互斥锁
+   * ------------------------------------------------------------------ */
+
+  // GM 存储在各标签页间共享，可用作轻量跨页锁；
+  // 降级到 localStorage 时仅同域页面互斥（跨子域不共享），尽力而为。
+  function acquireChargeLock() {
+    const now = Date.now();
+    const heldAt = Number(gmGet(CHARGE_LOCK_KEY, 0));
+    if (Number.isFinite(heldAt) && heldAt > 0 && now - heldAt < CHARGE_LOCK_TTL_MS) return false;
+    gmSet(CHARGE_LOCK_KEY, now);
+    return true;
+  }
+
+  function releaseChargeLock() {
+    gmSet(CHARGE_LOCK_KEY, 0);
   }
 
   /* ------------------------------------------------------------------ *
@@ -797,7 +871,9 @@
   function markDone() {
     resetStateIfNewMonth();
     state.status = 'success';
-    state.message = '已手动标记本月完成，本月将不再自动领取或投喂。';
+    // 同时视为已投喂：否则菜单「立即检查并执行」仍会补一次充电，造成重复扣券。
+    state.charged = true;
+    state.message = '已手动标记本月完成（含投喂），本月将不再自动领取或投喂。';
     state.lastAttemptAt = Date.now();
     gmSet(STATE_KEY, state);
     window.clearTimeout(autoTimer);
@@ -911,7 +987,7 @@
   function statusKind(status) {
     if (status === 'success') return 'success';
     if (status === 'error') return 'error';
-    if (status === 'logged-out' || status === 'not-vip' || status === 'no-target' || status === 'partial') {
+    if (status === 'logged-out' || status === 'not-vip' || status === 'not-annual' || status === 'no-target' || status === 'partial') {
       return 'warn';
     }
     return 'info';
