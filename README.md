@@ -8,7 +8,7 @@
 |---|---|---|
 | 图片验证码自动识别 | 自动识别页面图片验证码并填入输入框；内置 ddddocr ONNX 与 Tesseract.js 双引擎，可在油猴菜单切换 | [使用说明](autofill_authcode/README.md) |
 | B 站游客播放增强 | 自动关闭登录弹层，可选隐藏登录与 App 提示；仅优化无需登录的公开内容，不绕过会员或付费限制 | [使用说明](bilibili_guest_view/README.md) |
-| B 站大会员每月 B 币券自动领取并投喂 | 检测当前账号是否为大会员；若是，每月自动领取 5 张 B 币券并以「充电」方式投喂给指定用户，仅扣 B 币券/余额，不扣现金 | [使用说明](bilibili_vip_bcoin/README.md) |
+| B 站大会员每月 B 币券自动领取并投喂 | 按卡券包权益周期为年度大会员自动领取 5 B 币券，并以「充电」方式投喂给指定用户，仅扣 B 币券/余额 | [使用说明](bilibili_vip_bcoin/README.md) |
 | NodeSeek 每日自动签到 | 访问 NodeSeek 时自动签到，可在油猴菜单选择正常签到（固定 5 个鸡腿）或碰碰运气（随机鸡腿） | [使用说明](nodeseek_daily_checkin/README.md) |
 | V2EX 每日自动签到 | 访问 V2EX 时自动领取每日登录奖励，支持同日去重、失败冷却与手动检查 | [使用说明](v2ex_daily_checkin/README.md) |
 

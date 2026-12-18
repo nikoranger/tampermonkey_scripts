@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         B 站大会员每月 B 币券自动领取并投喂
 // @namespace    https://github.com/nikoranger/tampermonkey_scripts/tree/main/bilibili_vip_bcoin
-// @version      0.4.0
-// @description  检测当前账号是否为年度大会员；若是，每月自动领取 5 张 B 币券（支持卡券包页面自动领取）并以「充电」方式投喂给指定用户，仅扣 B 币券/余额，不扣现金
+// @version      0.4.1
+// @description  为年度大会员按卡券包权益周期自动领取 5 B 币券，并以「充电」方式投喂给指定用户，仅扣 B 币券/余额
 // @author       niko
 // @license      MIT
 // @match        https://www.bilibili.com/*
@@ -22,8 +22,8 @@
  * --------
  * 本脚本只在「当前浏览器已登录的 B 站账号」上执行三件事：
  *   1. 通过 nav 接口读取登录状态与大会员状态；
- *   2. 通过大会员权益接口（在卡券包页面优先点击页面领取按钮，失败或不在该页面时回退接口）
- *      领取当月的 5 张 B 币券（type=1，年度大会员专享权益；月度/过期会员自动跳过）；
+ *   2. 通过大会员权益接口（在卡券包页面优先点击可用的领取按钮）
+ *      按卡券包权益周期领取 5 B 币券（type=1，年度大会员专享权益；月度/过期会员自动跳过）；
  *   3. 通过「B 币充电」接口把 B 币券投喂给指定 UID（is_bp_remains_prior=true，仅扣 B 币券/余额）。
  *
  * 它不会：
@@ -33,7 +33,7 @@
  *   - 上传或收集任何账号/页面数据，所有请求都发往 B 站自己的接口。
  *
  * 注意：上述接口均为 B 站网页端使用的非公开接口，未对外承诺稳定，可能随改版失效（例如引入 WBI 签名）。
- * 脚本按「自然月」做本地去重；若你已经在别处（手动或其他工具）领过券或充过电，请用菜单里的
+ * 领券资格以卡券包为准，投喂按「自然月」做本地去重。若已在别处充过电，可用菜单里的
  * 「标记本月已完成」避免重复投喂。
  */
 
@@ -47,8 +47,13 @@
   const TOAST_ID = 'bili-vip-bcoin-toast';
 
   const API_NAV = 'https://api.bilibili.com/x/web-interface/nav';
+  const API_PRIVILEGES = 'https://api.bilibili.com/x/vip/privilege/my?platform=pc';
   const API_RECEIVE = 'https://api.bilibili.com/x/vip/privilege/receive';
   const API_ELEC_PAY = 'https://api.bilibili.com/x/ugcpay/web/v2/trade/elec/pay/quick';
+  const PACKAGE_HEADERS = {
+    Referer: 'https://account.bilibili.com/account/big/myPackage',
+    Origin: 'https://account.bilibili.com',
+  };
 
   // 投喂目标 UID：可在此直接写死，更推荐用油猴菜单里的「设置投喂目标 UID」配置（菜单优先）。
   // 0 表示未配置；未配置时脚本只自动领取 B 币券并提示，不会执行投喂。
@@ -57,10 +62,8 @@
   const AUTO_DELAY_MS = 1500;
   const REQUEST_TIMEOUT_MS = 15000;
   const RETRY_COOLDOWN_MS = 30 * 60 * 1000;      // 失败后 30 分钟冷却
-  const IDLE_COOLDOWN_MS = 6 * 60 * 60 * 1000;   // 未登录/非（年度）大会员/未配置目标 6 小时后再查
-  const TERMINAL_STATUSES = new Set(['success']);
+  const IDLE_COOLDOWN_MS = 6 * 60 * 60 * 1000;   // 等待权益刷新或账号条件变化时 6 小时后再查
 
-  const PACKAGE_CLAIM_DELAY_MS = 2500;           // 卡券包页面独立自动领取延迟（晚于主流程）
   const PACKAGE_CARD_WAIT_MS = 8000;             // 等待券卡片渲染的最长时间
   const PACKAGE_RESULT_WAIT_MS = 8000;           // 点击领取后等待结果的最长时间
   const PACKAGE_POLL_MS = 300;                   // DOM 轮询间隔
@@ -77,18 +80,14 @@
   let state = loadState();
   let running = false;
   let autoTimer = 0;
-  let packageClaimTimer = 0;
   let toastTimer = 0;
   let menuIds = [];
-  let claimPromise = null;
-  let pageClaimPromise = null;
 
   init();
 
   function init() {
     refreshMenus();
-    scheduleAutoRun();
-    schedulePackageAutoClaim();
+    scheduleAutoRun(AUTO_DELAY_MS, isPackagePage());
     watchSpaNavigation();
   }
 
@@ -96,46 +95,55 @@
    * 调度与去重
    * ------------------------------------------------------------------ */
 
-  function scheduleAutoRun(delay = AUTO_DELAY_MS) {
+  function scheduleAutoRun(delay = AUTO_DELAY_MS, ignoreCooldown = false) {
     window.clearTimeout(autoTimer);
     autoTimer = 0;
-    if (!settings.autoRun || shouldSkipAutoRun()) return;
+    if (!settings.autoRun || running) return;
+    refreshMonthlyState();
+    const wait = ignoreCooldown && !state.markedDone ? delay : Math.max(delay, autoRunWaitMs());
     autoTimer = window.setTimeout(() => {
       autoTimer = 0;
-      runFlow({ manual: false });
-    }, delay);
+      runFlow({ manual: false, ignoreCooldown });
+    }, wait);
   }
 
-  function shouldSkipAutoRun() {
-    if (!settings.autoRun) return true;
-    resetStateIfNewMonth();
-    if (TERMINAL_STATUSES.has(state.status)) return true;
-    const idle = state.status === 'logged-out' || state.status === 'not-vip' || state.status === 'not-annual' || state.status === 'no-target';
-    const cooldown = idle ? IDLE_COOLDOWN_MS : RETRY_COOLDOWN_MS;
-    if (state.lastAttemptAt && Date.now() - state.lastAttemptAt < cooldown) return true;
-    return false;
+  function autoRunWaitMs() {
+    if (state.markedDone) {
+      const [year, month] = state.month.split('-').map(Number);
+      const nextMonth = Date.UTC(year, month, 1) - 8 * 60 * 60 * 1000;
+      return Math.min(IDLE_COOLDOWN_MS, Math.max(0, nextMonth - Date.now()));
+    }
+    const cooldown = ['error', 'partial', 'busy'].includes(state.status) ? RETRY_COOLDOWN_MS : IDLE_COOLDOWN_MS;
+    return state.lastAttemptAt ? Math.max(0, state.lastAttemptAt + cooldown - Date.now()) : 0;
   }
 
-  async function runFlow({ manual }) {
+  async function runFlow({ manual, ignoreCooldown = false }) {
     if (running) {
       if (manual) toast('正在检查中，请稍候。', 'info', 4000);
       return;
     }
-    if (!manual && shouldSkipAutoRun()) return;
+    settings = loadSettings();
+    refreshMonthlyState();
+    if (!manual) {
+      if (!settings.autoRun) return;
+      if (state.markedDone || (!ignoreCooldown && autoRunWaitMs() > 0)) {
+        scheduleAutoRun();
+        return;
+      }
+    }
 
     window.clearTimeout(autoTimer);
     autoTimer = 0;
     running = true;
-    resetStateIfNewMonth();
-
-    if (manual) toast('正在检查大会员状态与本月 B 币券…', 'info', 0);
+    if (manual) toast('正在检查大会员状态与 B 币券权益…', 'info', 0);
     debug('开始执行', { manual, settings, state });
 
     try {
       const result = await performFlow();
+      const showResult = manual || result.claimed === 'success' || result.message !== state.message;
       applyResult(result);
       const kind = statusKind(result.status);
-      toast(result.message, kind, kind === 'error' ? 8000 : 6000);
+      if (showResult) toast(result.message, kind, kind === 'error' ? 8000 : 6000);
       if (result.status === 'error' || result.status === 'partial') warn(result.message);
       debug('执行结果', result, state);
     } catch (error) {
@@ -145,6 +153,7 @@
       warn(message, error);
     } finally {
       running = false;
+      scheduleAutoRun();
     }
   }
 
@@ -173,25 +182,20 @@
     }
 
     const d = nav.data;
-    const vipActive = d.vipStatus === 1 || (d.vip && d.vip.status === 1);
-    const vipType = Number(d.vipType || (d.vip && d.vip.type) || 0);
-    const isVip = isAnnualVip(d);
+    const vipStatus = Number(d.vip?.status ?? d.vipStatus);
+    const vipType = Number(d.vip?.type ?? d.vipType);
     debug('nav', {
       mid: d.mid,
       uname: d.uname,
-      vipStatus: d.vipStatus,
+      vipStatus,
       vipType,
-      vipActive,
-      isVip,
       couponBalance: d.wallet && d.wallet.coupon_balance,
     });
 
-    // 每月 5 张 B 币券是年度大会员专享权益：月度大会员（vipType=1）与已过期会员
-    // （vipStatus=0，部分账号 vipType 仍保留 2）一律跳过，避免整月反复无效领券。
-    if (!vipActive) {
+    if (vipStatus !== 1) {
       return { status: 'not-vip', vip: false, message: '当前账号不是大会员，已跳过本月领取与投喂。' };
     }
-    if (!isVip) {
+    if (vipType !== 2) {
       return {
         status: 'not-annual',
         vip: true,
@@ -208,43 +212,41 @@
       };
     }
 
-    // 2. 领取当月 5 张 B 币券（卡券包页面优先点击页面领取按钮，其余情况走接口；69801 视为已领取）
-    let claimed = state.claimed;
-    if (claimed !== 'success' && claimed !== 'already') {
-      const receive = await claimCoupons(csrf, d);
-      claimed = receive.claimed || '';
-      debug('领取 B 币券结果', receive);
-      if (!receive.ok) {
-        return { status: 'error', vip: true, claimed: '', message: receive.message };
-      }
+    // 卡券包按权益周期刷新，「本次已领」可能跨月，始终重查服务端领取状态。
+    const receive = await claimCoupons(csrf);
+    const { claimed, message } = receive;
+    debug('领取 B 币券结果', receive);
+    if (!receive.ok) {
+      return { status: 'error', vip: true, claimed, message };
     }
 
-    // 3. 本月已投喂完成则直接返回
+    refreshMonthlyState();
     if (state.charged) {
       return {
         status: 'success',
         vip: true,
         claimed,
-        charged: true,
-        message: `本月已完成：B 币券${claimed === 'already' ? '此前已领取' : '已领取'}，并已投喂给 UID ${Number(settings.targetUid || DEFAULT_TARGET_UID || 0)}。`,
+        message: `${message} 本月投喂已完成。`,
       };
     }
 
-    // 4. 目标用户（未配置 UID 时只领券，不投喂）
+    // 投喂目标由用户配置，尚未配置时只领取 B 币券。
     const targetUid = Number(settings.targetUid || DEFAULT_TARGET_UID || 0);
     if (!Number.isInteger(targetUid) || targetUid <= 0) {
       return {
         status: 'no-target',
         vip: true,
         claimed,
-        charged: false,
-        message: claimed === 'already'
-          ? '本月 B 币券此前已领取；请先在油猴菜单里「设置投喂目标 UID」，否则不会投喂。'
-          : '本月 B 币券已领取；请先在油猴菜单里「设置投喂目标 UID」，否则不会投喂。',
+        message: `${message} 可通过油猴菜单设置投喂目标 UID。`,
       };
     }
 
-    // 5. 充电投喂（只认 data.status === 4；已成功则本月不再重复扣券）
+    // 跨月时上一轮可能仍显示「已领取」，确认还有券可用再补投。
+    if (claimed === 'already' && !(Number(d.wallet?.coupon_balance) > 0)) {
+      return { status: 'waiting', vip: true, claimed, message };
+    }
+
+    // 充电投喂（只认 data.status === 4；已成功则本月不再重复扣券）
     //    多个 B 站标签页可能同时触发主流程（页面内 running 标志无法跨页互斥），
     //    先取跨标签互斥锁，再从存储重读最新状态，避免并发重复扣券投喂。
     if (!acquireChargeLock()) {
@@ -252,20 +254,17 @@
         status: 'busy',
         vip: true,
         claimed,
-        charged: false,
         message: '检测到其他页面正在执行投喂，本次已跳过，稍后会自动确认本月结果。',
       };
     }
     try {
-      const latest = loadState();
-      if (latest.charged && latest.month === state.month) {
-        state = latest;
+      refreshMonthlyState();
+      if (state.charged) {
         return {
           status: 'success',
           vip: true,
           claimed,
-          charged: true,
-          message: `本月已完成：B 币券${claimed === 'already' ? '此前已领取' : '已领取'}，并已投喂给 UID ${targetUid}。`,
+          message: `${message} 本月投喂已完成。`,
         };
       }
 
@@ -276,35 +275,48 @@
           status: 'partial',
           vip: true,
           claimed,
-          charged: false,
           message: `B 币券已就绪，但投喂失败：${charge.message}`,
         };
       }
 
+      refreshMonthlyState();
+      state.charged = true;
+      gmSet(STATE_KEY, state);
       return {
         status: 'success',
         vip: true,
         claimed,
-        charged: true,
-        message: `本月完成：领取 5 张 B 币券并以充电方式投喂给 UID ${targetUid}（仅扣 B 币券/余额）。`,
+        message: `${message} 已投喂给 UID ${targetUid}（仅扣 B 币券/余额）。`,
       };
     } finally {
       releaseChargeLock();
     }
   }
 
-  async function claimCoupons(csrf, navData) {
-    if (claimPromise) return claimPromise;
-    claimPromise = (async () => {
-      if (isPackagePage()) {
-        const pageResult = await claimViaPage(navData);
-        if (pageResult) return pageResult;
+  async function claimCoupons(csrf) {
+    const privilege = await readBCoinPrivilege();
+    if (Number(privilege?.state) === 1) {
+      return { ok: true, claimed: 'already', source: 'privilege', message: '本轮 B 币券已领取，等待下次权益开放。' };
+    }
+    if (isPackagePage()) {
+      const pageResult = await claimBCoinOnPackagePage();
+      if (pageResult) return pageResult;
+    }
+    return callReceive(csrf);
+  }
+
+  async function readBCoinPrivilege() {
+    try {
+      const json = readJson(await request('GET', API_PRIVILEGES, null, PACKAGE_HEADERS));
+      const list = json.data?.list;
+      if (json.code === 0 && Array.isArray(list)) {
+        return list.find((item) => Number(item?.type) === 1);
       }
-      return callReceive(csrf);
-    })().finally(() => {
-      claimPromise = null;
-    });
-    return claimPromise;
+      debug('读取卡券包权益失败', json.code, json.message);
+    } catch (error) {
+      debug('读取卡券包权益失败', error);
+    }
+    return null;
   }
 
   async function callReceive(csrf) {
@@ -312,8 +324,7 @@
     try {
       json = readJson(await request('POST', API_RECEIVE, form({ type: 1, platform: 'web', csrf }), {
         'Content-Type': 'application/x-www-form-urlencoded',
-        'Referer': 'https://account.bilibili.com/account/big/myPackage',
-        'Origin': 'https://account.bilibili.com',
+        ...PACKAGE_HEADERS,
       }));
     } catch (error) {
       return { ok: false, claimed: '', source: 'api', message: `领取请求失败：${describeError(error)}` };
@@ -321,9 +332,9 @@
 
     switch (json.code) {
       case 0:
-        return { ok: true, claimed: 'success', source: 'api', message: '已领取本月 5 张 B 币券。' };
+        return { ok: true, claimed: 'success', source: 'api', message: '已领取 5 B 币券。' };
       case 69801:
-        return { ok: true, claimed: 'already', source: 'api', message: '本月 B 币券此前已领取。' };
+        return { ok: true, claimed: 'already', source: 'api', message: '本轮 B 币券已领取，等待下次权益开放。' };
       case -101:
         return { ok: false, claimed: '', source: 'api', message: '登录状态已失效，请重新登录 B 站。' };
       case -111:
@@ -386,60 +397,13 @@
     }
   }
 
-  function claimViaPage(navData) {
-    if (pageClaimPromise) return pageClaimPromise;
-    pageClaimPromise = claimBCoinOnPackagePage(navData).finally(() => {
-      pageClaimPromise = null;
-    });
-    return pageClaimPromise;
-  }
-
-  // 在卡券包页面独立触发一次自动领取（主流程因冷却等原因未执行时兜底），仍遵循自动执行开关。
-  function schedulePackageAutoClaim() {
-    window.clearTimeout(packageClaimTimer);
-    packageClaimTimer = 0;
-    if (!settings.autoRun || !isPackagePage()) return;
-    packageClaimTimer = window.setTimeout(() => {
-      packageClaimTimer = 0;
-      runPackagePageAutoClaim();
-    }, PACKAGE_CLAIM_DELAY_MS);
-  }
-
-  async function runPackagePageAutoClaim() {
-    if (!settings.autoRun || !isPackagePage() || running) return;
-    resetStateIfNewMonth();
-    if (TERMINAL_STATUSES.has(state.status)) return;
-    if (state.claimed === 'success' || state.claimed === 'already') return;
-    if (claimPromise || pageClaimPromise) return;
-    try {
-      if (typeof GM_xmlhttpRequest !== 'function') return;
-      const csrf = getCsrf();
-      if (!csrf) return;
-      const nav = readJson(await request('GET', API_NAV));
-      if (nav.code !== 0 || !nav.data || nav.data.isLogin === false) return;
-      const d = nav.data;
-      // B 币券为年度大会员专享权益，仅年度会员执行页面领取。
-      if (!isAnnualVip(d)) return;
-      if (claimPromise || pageClaimPromise) return;
-      const result = await claimViaPage(d);
-      if (!result) return;
-      debug('卡券包页面自动领取结果', result);
-      if (result.ok) {
-        setClaimedState(result.claimed);
-        toast(result.message, 'success', 6000);
-      } else {
-        toast(result.message, 'error', 8000);
-      }
-    } catch (error) {
-      debug('卡券包页面自动领取异常', error);
-    }
-  }
-
-  // account.bilibili.com 为 Vue SPA：站内导航到卡券包页面时脚本不会重新注入，
-  // 这里 hook pushState/replaceState/popstate，进入卡券包页面时补一次独立领取调度。
+  // 卡券包是 SPA 路由，进入时立即安排检查。
   function watchSpaNavigation() {
+    let onPackagePage = isPackagePage();
     const onLocationChanged = () => {
-      if (isPackagePage()) schedulePackageAutoClaim();
+      const wasOnPackagePage = onPackagePage;
+      onPackagePage = isPackagePage();
+      if (onPackagePage && !wasOnPackagePage) scheduleAutoRun(AUTO_DELAY_MS, true);
     };
     for (const type of ['pushState', 'replaceState']) {
       const original = window.history[type];
@@ -453,20 +417,12 @@
     window.addEventListener('popstate', onLocationChanged);
   }
 
-  async function claimBCoinOnPackagePage(navData) {
-    if (!isPackagePage()) return null;
+  async function claimBCoinOnPackagePage() {
     const found = await waitForValue(() => {
       const card = readBCoinCard();
       return card && cardClaimState(card) !== 'unknown' ? card : null;
     }, PACKAGE_CARD_WAIT_MS);
-    if (!found) return null;
-
-    if (cardClaimState(found) === 'already') {
-      return { ok: true, claimed: 'already', source: 'page', message: '页面显示本月 B 币券已领取。' };
-    }
-    // 仅年度大会员在页面上点击「立即领取」才会真正领取；其他情况交给领取接口返回明确错误。
-    if (!isAnnualVip(navData)) return null;
-    if (!found.button || !found.button.isConnected) return null;
+    if (!found || cardClaimState(found) !== 'unclaimed' || !isPackagePage() || !found.button.isConnected) return null;
 
     found.button.click();
     debug('已点击页面 B 币券领取按钮');
@@ -489,28 +445,27 @@
     }, PACKAGE_RESULT_WAIT_MS);
 
     if (!outcome) {
-      return {
-        ok: false,
-        claimed: '',
-        source: 'page',
-        message: '已点击页面领取按钮，但未检测到领取结果，请刷新卡券包页面确认。',
-      };
+      const privilege = await readBCoinPrivilege();
+      if (Number(privilege?.state) !== 1) {
+        return { ok: false, claimed: '', source: 'page', message: '已点击领取按钮，请在卡券包确认结果或完成页面提示的验证。' };
+      }
     }
-    if (outcome.dialog) dismissCommonDialog(outcome.dialog);
-    if (outcome.ok) {
+    if (outcome?.dialog) dismissCommonDialog(outcome.dialog);
+    if (!outcome || outcome.ok) {
       return {
         ok: true,
         claimed: 'success',
         source: 'page',
-        message: '已通过卡券包页面领取本月 5 张 B 币券。',
+        message: '已通过卡券包页面领取 5 B 币券。',
       };
     }
-    if (/已领取|已经领取|领取过/.test(outcome.message)) {
+    const privilege = await readBCoinPrivilege();
+    if (Number(privilege?.state) === 1) {
       return {
         ok: true,
         claimed: 'already',
         source: 'page',
-        message: '本月 B 币券此前已领取。',
+        message: '本轮 B 币券已领取，等待下次权益开放。',
       };
     }
     return {
@@ -526,6 +481,7 @@
     if (!root) return null;
     const buttons = root.querySelectorAll('.coupon-btn');
     for (const button of buttons) {
+      if (!isElementVisible(button)) continue;
       const card = button.closest('.coupon-wrapper, .coupon-content') || button.parentElement;
       if (!card) continue;
       const content = normalizeText(card.textContent);
@@ -533,29 +489,18 @@
         content.includes('B币券') || content.includes('年度专享B币赠送');
       if (!isBCoin) continue;
       return {
-        card,
         button,
         label: normalizeText(button.textContent),
-        disabled: button.classList.contains('coupon-btn-disable'),
+        disabled: button.matches(':disabled, [aria-disabled="true"], .coupon-btn-disable'),
       };
     }
     return null;
   }
 
   function cardClaimState(card) {
-    if (!card) return 'missing';
-    if (card.disabled || card.label.includes('已领') || card.label.includes('去使用')) return 'already';
-    if (card.label.includes('领取')) return 'unclaimed';
+    if (card.label === '本次已领' || card.label === '已领取') return 'already';
+    if (!card.disabled && card.label === '立即领取') return 'unclaimed';
     return 'unknown';
-  }
-
-  function isAnnualVip(navData) {
-    if (!navData) return false;
-    const vipStatus = Number(navData.vipStatus === undefined
-      ? (navData.vip && navData.vip.status)
-      : navData.vipStatus);
-    const vipType = Number(navData.vipType || (navData.vip && navData.vip.type) || 0);
-    return vipStatus === 1 && vipType === 2;
   }
 
   function findVisibleCommonDialog(titleText) {
@@ -604,12 +549,6 @@
       };
       check();
     });
-  }
-
-  function setClaimedState(claimed) {
-    resetStateIfNewMonth();
-    state.claimed = claimed;
-    gmSet(STATE_KEY, state);
   }
 
   /* ------------------------------------------------------------------ *
@@ -700,12 +639,13 @@
    * ------------------------------------------------------------------ */
 
   function applyResult(result) {
-    resetStateIfNewMonth();
+    refreshMonthlyState();
     state = {
       month: state.month,
       vip: Boolean(result.vip),
-      claimed: result.claimed || state.claimed || '',
-      charged: result.charged === undefined ? state.charged : Boolean(result.charged),
+      claimed: result.claimed ?? state.claimed,
+      charged: state.charged,
+      markedDone: state.markedDone,
       status: result.status,
       message: result.message,
       lastAttemptAt: Date.now(),
@@ -713,16 +653,14 @@
     gmSet(STATE_KEY, state);
   }
 
-  function resetStateIfNewMonth() {
+  function refreshMonthlyState() {
     const month = shanghaiMonthKey();
-    if (state.month !== month) {
-      state = emptyState(month);
-      gmSet(STATE_KEY, state);
-    }
+    const stored = loadState();
+    state = stored.month === month ? stored : emptyState(month);
   }
 
   function emptyState(month = shanghaiMonthKey()) {
-    return { month, vip: false, claimed: '', charged: false, status: '', message: '', lastAttemptAt: 0 };
+    return { month, vip: false, claimed: '', charged: false, markedDone: false, status: '', message: '', lastAttemptAt: 0 };
   }
 
   function loadState() {
@@ -733,6 +671,9 @@
       vip: Boolean(stored.vip),
       claimed: typeof stored.claimed === 'string' ? stored.claimed : '',
       charged: Boolean(stored.charged),
+      // 兼容旧版本已经手动标记完成的月份。
+      markedDone: typeof stored.markedDone === 'boolean' ? stored.markedDone
+        : (typeof stored.message === 'string' && stored.message.startsWith('已手动标记本月完成')),
       status: typeof stored.status === 'string' ? stored.status : '',
       message: typeof stored.message === 'string' ? stored.message : '',
       lastAttemptAt: Number.isFinite(stored.lastAttemptAt) ? stored.lastAttemptAt : 0,
@@ -841,12 +782,9 @@
     }
     settings.targetUid = Number(value);
     saveSettings();
-    // 重新配置目标后重置本月状态，让脚本可以立即按新目标重新检查。
-    state = emptyState();
-    gmSet(STATE_KEY, state);
     refreshMenus();
     toast(`投喂目标已设为 UID ${settings.targetUid}。`, 'success', 4000);
-    scheduleAutoRun(300);
+    scheduleAutoRun(300, true);
   }
 
   function setChargeNum() {
@@ -869,17 +807,15 @@
   }
 
   function markDone() {
-    resetStateIfNewMonth();
+    refreshMonthlyState();
     state.status = 'success';
+    state.markedDone = true;
     // 同时视为已投喂：否则菜单「立即检查并执行」仍会补一次充电，造成重复扣券。
     state.charged = true;
     state.message = '已手动标记本月完成（含投喂），本月将不再自动领取或投喂。';
     state.lastAttemptAt = Date.now();
     gmSet(STATE_KEY, state);
-    window.clearTimeout(autoTimer);
-    autoTimer = 0;
-    window.clearTimeout(packageClaimTimer);
-    packageClaimTimer = 0;
+    scheduleAutoRun();
     toast(state.message, 'success', 6000);
   }
 
@@ -943,11 +879,12 @@
       warn(message, error);
     } finally {
       running = false;
+      if (!autoTimer) scheduleAutoRun();
     }
   }
 
   function showStatus() {
-    resetStateIfNewMonth();
+    refreshMonthlyState();
     if (!state.status) {
       toast(settings.autoRun ? '本月尚未检查。' : '自动执行已关闭，本月尚未检查。', 'info', 5500);
       return;
@@ -960,14 +897,9 @@
     settings.autoRun = !settings.autoRun;
     saveSettings();
     refreshMenus();
-    window.clearTimeout(autoTimer);
-    autoTimer = 0;
-    window.clearTimeout(packageClaimTimer);
-    packageClaimTimer = 0;
+    scheduleAutoRun(300, settings.autoRun);
     if (settings.autoRun) {
       toast('自动执行已开启。', 'success', 3500);
-      scheduleAutoRun(300);
-      schedulePackageAutoClaim();
     } else {
       toast('自动执行已关闭，仍可从菜单手动执行。', 'info', 4500);
     }
