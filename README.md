@@ -11,6 +11,7 @@
 | B 站大会员每月 B 币券自动领取并投喂 | 按卡券包权益周期为年度大会员自动领取 5 B 币券，并以「充电」方式投喂给指定用户，仅扣 B 币券/余额 | [使用说明](bilibili_vip_bcoin/README.md) |
 | NodeSeek 每日自动签到 | 访问 NodeSeek 时自动签到，可在油猴菜单选择正常签到（固定 5 个鸡腿）或碰碰运气（随机鸡腿） | [使用说明](nodeseek_daily_checkin/README.md) |
 | V2EX 每日自动签到 | 访问 V2EX 时自动领取每日登录奖励，支持同日去重、失败冷却与手动检查 | [使用说明](v2ex_daily_checkin/README.md) |
+| YouTube 视频直链解析与下载 | 在 YouTube 视频页解析播放器下发的格式列表，按分辨率/编码/大小列出直链，提供下载、复制与打开入口；音视频分离格式给出 ffmpeg 合并命令 | [使用说明](youtube_downloader/README.md) |
 
 ## 安装脚本
 
@@ -25,6 +26,7 @@
 - B 站大会员 B 币券自动领取并投喂：[vip-bcoin.user.js](https://raw.githubusercontent.com/nikoranger/tampermonkey_scripts/main/bilibili_vip_bcoin/vip-bcoin.user.js)
 - NodeSeek 每日自动签到：[nodeseek-daily-checkin.user.js](https://raw.githubusercontent.com/nikoranger/tampermonkey_scripts/main/nodeseek_daily_checkin/nodeseek-daily-checkin.user.js)
 - V2EX 每日自动签到：[v2ex-daily-checkin.user.js](https://raw.githubusercontent.com/nikoranger/tampermonkey_scripts/main/v2ex_daily_checkin/v2ex-daily-checkin.user.js)
+- YouTube 视频直链解析与下载：[youtube-downloader.user.js](https://raw.githubusercontent.com/nikoranger/tampermonkey_scripts/main/youtube_downloader/youtube-downloader.user.js)
 
 也可以手动新建脚本，把 `.user.js` 的全部内容粘贴进去保存。
 
@@ -46,8 +48,11 @@
 ├── nodeseek_daily_checkin/     # NodeSeek 每日自动签到
 │   ├── nodeseek-daily-checkin.user.js
 │   └── README.md
-└── v2ex_daily_checkin/         # V2EX 每日自动签到
+├── v2ex_daily_checkin/         # V2EX 每日自动签到
     ├── v2ex-daily-checkin.user.js
+    └── README.md
+└── youtube_downloader/         # YouTube 视频直链解析与下载
+    ├── youtube-downloader.user.js
     └── README.md
 ```
 
@@ -59,3 +64,5 @@
 ## License
 
 本项目以 [MIT License](LICENSE) 发布，Copyright (c) 2026 niko。
+
+> AI生成
